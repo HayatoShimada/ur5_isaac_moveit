@@ -1,9 +1,11 @@
 # ur5_isaac_moveit
 
 ROS2 Humble 用 UR5 MoveIt2 パッケージ。
-Kit App Template (Omniverse Kit SDK) 上の UR5 PhysX シミュレーションと連携し、RViz2 からモーションプランニング・実行を行います。
+Isaac Sim 上の UR5 シミュレーションと連携し、RViz2 からモーションプランニング・実行を行います。
 
-## アーキテクチャ
+## アーキテクチャ更新: ros2_control への移行
+
+これまでは独自の `trajectory_bridge.py` インターフェースを利用していましたが、現在は公式の **`ros2_control`** アーキテクチャ (`isaac_ros2_control` プラグイン) に完全に移行しています。
 
 ```
 ┌──────────────────────────────────────┐
@@ -12,14 +14,14 @@ Kit App Template (Omniverse Kit SDK) 上の UR5 PhysX シミュレーション�
 └────────────┬─────────────────────────┘
              │ FollowJointTrajectory action
 ┌────────────┴─────────────────────────┐
-│ trajectory_bridge.py                 │
-│ ・action server → /joint_commands pub│
-│ ・/joint_states sub (フィードバック)  │
+│ ros2_control (controller_manager)    │
+│ ・scaled_joint_trajectory_controller │
+│ ・joint_state_broadcaster            │
 └────────────┬─────────────────────────┘
-             │ ROS2 topics (/joint_states, /joint_commands)
+             │ isaac_ros2_control Plugin (ハードウェアインターフェース)
 ┌────────────┴─────────────────────────┐
-│ ros2_kit_bridge.py (Kit側リポジトリ)  │
-│ ・ROS2 topics ↔ UDP ↔ Kit extension  │
+│ Isaac Sim (Omnigraph)                │
+│ ・ROS2 ControlComponent              │
 └──────────────────────────────────────┘
 ```
 
@@ -28,74 +30,68 @@ Kit App Template (Omniverse Kit SDK) 上の UR5 PhysX シミュレーション�
 - **ROS2 Humble** (`/opt/ros/humble/`)
 - **MoveIt2**: `sudo apt install ros-humble-moveit`
 - **UR パッケージ**: `sudo apt install ros-humble-ur-moveit-config ros-humble-ur-description`
-- **Kit 側**: [ur5_isaac_temp](https://github.com/HayatoShimada/ur5_isaac_temp) がビルド・起動済み
+- **Isaac Sim** と `omni.isaac.ros2_bridge` 拡張機能が有効であること
 
 ## ビルド
 
+依存関係にあるパッケージ（`ur_client_library` など）と共にビルドします。
+
 ```bash
-# ワークスペース作成 (初回のみ)
-mkdir -p ~/ros2_ws/src
-cd ~/ros2_ws/src
-git clone <this-repo-url> ur5_isaac_moveit
+# ワークスペースに移動
+cd ~/repos/src/isaac_sim/ros2_ws
+
+# 依存リポジトリのクローン
+cd src
+git clone -b master https://github.com/UniversalRobots/Universal_Robots_Client_Library.git
+cd ..
 
 # ビルド
-cd ~/ros2_ws
 source /opt/ros/humble/setup.bash
-colcon build --packages-select ur5_isaac_moveit
-source install/setup.bash
+colcon build --packages-select ur_client_library ur5_isaac_moveit
 ```
 
-## 起動
+## 起動手順
+
+起動は **1. ROS 2側の起動** と **2. Isaac Sim側のセットアップ** の両方が必要です。
+
+### 1. ROS 2 側 (MoveIt 2 & RViz & コントローラー) の起動
+
+ターミナルを開き、以下のコマンドを実行します。
 
 ```bash
+cd ~/repos/src/isaac_sim/ros2_ws
 source /opt/ros/humble/setup.bash
-source ~/ros2_ws/install/setup.bash
+source install/setup.bash
 
-# MoveIt2 + RViz2 + trajectory_bridge を一括起動
+# 【重要】ホスト-コンテナ間でROS 2 UDP通信を安定させるための環境変数設定
+export ROS_DOMAIN_ID=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=/home/user/repos/src/isaac_sim/fastrtps_profiles.xml
+
+# Launchファイルの実行
 ros2 launch ur5_isaac_moveit ur5_moveit_isaac.launch.py
 ```
 
-launch ファイルが自動的に以下を設定します：
-- `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`
-- `FASTRTPS_DEFAULT_PROFILES_FILE` (UDP-only プロファイル)
+※ 起動後、ターミナル上に `waiting for service /controller_manager/list_controllers to become available...` と表示されれば正常です。これは Isaac Sim 側からの接続を待っている状態です。
 
-## ファイル構成
+### 2. Isaac Sim 側の起動・連携
 
-```
-ur5_isaac_moveit/
-├── CMakeLists.txt
-├── package.xml
-├── config/
-│   ├── fastrtps_profile.xml       # FastRTPS DDS設定 (UDP only, 共有メモリ無効)
-│   └── ur5_controllers.yaml       # MoveIt2 コントローラ設定
-├── launch/
-│   └── ur5_moveit_isaac.launch.py # 一括起動ファイル
-└── scripts/
-    ├── trajectory_bridge.py       # FollowJointTrajectory action → /joint_commands
-    └── moveit_commander_demo.py   # MoveIt2 Python API デモ
-```
+Isaac Sim を開き、Action Graph から `ros2_control` と連携するノードを構築します。
 
-## 主要コンポーネント
+1. **Window > Visual Scripting > Action Graph** を開く。
+2. 以下のノードを追加・接続します。
+   - **On Playback Tick**: 実行タイミング（`Execution Input` へ接続）
+   - **isaac_read_simulation_time**: （オプション）シミュレーション時間の同期用
+   - **ROS2 Context**
+   - **ROS2 ControlComponent**: Target Prim に制御対象のロボット（例: `/World/ur5`）を指定。
+3. **Play（再生）** ボタンを押します。
+4. Isaac Sim が再生されると、1で待機していた ROS 2 側のコントローラーが認識され、「You can start planning now!」というログが出力されます。
 
-### trajectory_bridge.py
+## 動作確認 (Plan & Execute)
 
-MoveIt2 の `FollowJointTrajectory` action を受け取り、トラジェクトリポイントを時間補間しながら `/joint_commands` トピックに publish します。
-
-- **Action Server**: `/scaled_joint_trajectory_controller/follow_joint_trajectory`
-- **Publisher**: `/joint_commands` (sensor_msgs/JointState)
-- **Subscriber**: `/joint_states` (フィードバック用)
-
-### fastrtps_profile.xml
-
-DDS 通信を UDP のみに制限するプロファイル。共有メモリを無効化し、Docker コンテナや異なるプロセス間の通信を確実にします。
-
-### ur5_controllers.yaml
-
-MoveIt2 のコントローラマネージャ設定。`scaled_joint_trajectory_controller` を FollowJointTrajectory 型で定義しています。
-
-## 関連リポジトリ
-
-- **Kit App Template (UR5 可視化 + UDP ブリッジ)**: [HayatoShimada/ur5_isaac_temp](https://github.com/HayatoShimada/ur5_isaac_temp)
+1. RViz2 画面内で、UR5 の手先（エンドエフェクタ）のインタラクティブマーカーをドラッグして目標姿勢を設定します。
+2. 左下の **MoveIt 2 制御パネル** の「Planning」タブの中にある **「Plan & Execute」** ボタンをクリックします。
+3. 軌道生成が成功すると、RViz 上でロボットの残像が動き、同時に Isaac Sim 上の物理ロボットも連動して動きます。
 
 ## License
 

@@ -3,12 +3,11 @@ project(ur5_isaac_moveit)
 
 find_package(ament_cmake REQUIRED)
 
-install(DIRECTORY config launch scripts
+install(DIRECTORY config launch urdf scripts
   DESTINATION share/${PROJECT_NAME}
 )
 
 install(PROGRAMS
-  scripts/trajectory_bridge.py
   scripts/moveit_commander_demo.py
   DESTINATION lib/${PROJECT_NAME}
 )
